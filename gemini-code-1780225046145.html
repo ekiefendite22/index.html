@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Conveyor Monitoring - Eki</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        body { background-color: #030c1a; color: #d0e8ff; font-family: 'Courier New', monospace; }
+        .card { background: #06152b; border: 1px solid #0e2540; border-radius: 8px; padding: 15px; }
+        .status-on { color: #10b981; background: #052e16; }
+        .status-off { color: #ef4444; background: #2d0a0a; }
+    </style>
+</head>
+<body class="p-4">
+    <div class="flex justify-between items-center mb-6 bg-[#040f20] p-4 rounded-lg border-b border-[#0c1e38]">
+        <div>
+            <h1 class="text-xl font-bold tracking-widest text-[#c8e8ff]">CONVEYOR SYSTEM V2.4</h1>
+            <p class="text-xs text-[#3a6080]">ESP32 IoT · PID Real-Time Monitoring</p>
+        </div>
+        <div class="flex gap-4">
+            <div id="mqtt-status" class="status-off px-3 py-1 rounded text-[10px] font-bold">MQTT: DISCONNECTED</div>
+        </div>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
+        <div class="card text-center">
+            <p class="text-[10px] text-[#3a6080]">BELT TENSION</p>
+            <h2 id="val-tension" class="text-3xl font-bold text-[#00d4ff]">0.0<span class="text-sm font-normal ml-1">N</span></h2>
+        </div>
+        <div class="card text-center">
+            <p class="text-[10px] text-[#3a6080]">MOTOR SPEED</p>
+            <h2 id="val-rpm" class="text-3xl font-bold text-[#a78bfa]">0<span class="text-sm font-normal ml-1">RPM</span></h2>
+        </div>
+        <div class="card text-center">
+            <p class="text-[10px] text-[#3a6080]">SLIP RATE</p>
+            <h2 id="val-slip" class="text-3xl font-bold text-[#10b981]">0.0<span class="text-sm font-normal ml-1">%</span></h2>
+        </div>
+        <div class="card text-center">
+            <p class="text-[10px] text-[#3a6080]">STEPPER POS</p>
+            <h2 id="val-step" class="text-3xl font-bold text-[#fbbf24]">0</h2>
+        </div>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+        <div class="card h-64">
+            <canvas id="tensionChart"></canvas>
+        </div>
+        <div class="card h-64">
+            <canvas id="speedChart"></canvas>
+        </div>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="card">
+            <h3 class="text-xs font-bold text-[#7ba0c0] mb-4">MAIN CONTROL</h3>
+            <label class="text-[10px] block mb-2">TENSION SETPOINT (N): <span id="sp-label" class="text-[#00d4ff]">150</span></label>
+            <input type="range" id="sp-range" min="80" max="220" value="150" class="w-full mb-4">
+            <button onclick="sendSetpoint()" class="w-full bg-[#002e52] text-[#00d4ff] border border-[#004a80] py-2 rounded font-bold hover:bg-[#004a80]">APPLY SETPOINT</button>
+            <button onclick="sendStop()" class="w-full mt-2 bg-[#3d0000] text-[#ff2222] border border-[#cc0000] py-4 rounded font-bold hover:bg-[#660000]">EMERGENCY STOP</button>
+        </div>
+        <div class="card">
+            <h3 class="text-xs font-bold text-[#7ba0c0] mb-4">PID TUNING</h3>
+            <div class="grid grid-cols-3 gap-2">
+                <input id="kp-in" type="number" placeholder="Kp" class="bg-[#030d1a] border border-[#00d4ff50] p-2 rounded text-[#00d4ff]">
+                <input id="ki-in" type="number" placeholder="Ki" class="bg-[#030d1a] border border-[#a78bfa50] p-2 rounded text-[#a78bfa]">
+                <input id="kd-in" type="number" placeholder="Kd" class="bg-[#030d1a] border border-[#10b98150] p-2 rounded text-[#10b981]">
+            </div>
+            <button onclick="sendPID()" class="w-full mt-4 bg-[#12003a] text-[#a78bfa] border border-[#4a1a90] py-2 rounded font-bold hover:bg-[#4a1a90]">UPDATE PID</button>
+        </div>
+    </div>
+
+    <script>
+        // -- Konfigurasi MQTT --
+        const broker = 'ws://broker.emqx.io:8083/mqtt';
+        const client = mqtt.connect(broker);
+
+        client.on('connect', () => {
+            document.getElementById('mqtt-status').innerText = 'MQTT: CONNECTED';
+            document.getElementById('mqtt-status').className = 'status-on px-3 py-1 rounded text-[10px] font-bold';
+            client.subscribe('eki/conveyor/sensor');
+        });
+
+        // -- Grafik --
+        const ctxT = document.getElementById('tensionChart').getContext('2d');
+        const tensionChart = new Chart(ctxT, {
+            type: 'line',
+            data: { labels: [], datasets: [{ label: 'Tension (N)', data: [], borderColor: '#00d4ff', tension: 0.4 }] },
+            options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: false } } }
+        });
+
+        const ctxS = document.getElementById('speedChart').getContext('2d');
+        const speedChart = new Chart(ctxS, {
+            type: 'line',
+            data: { labels: [], datasets: [{ label: 'RPM', data: [], borderColor: '#a78bfa', tension: 0.4 }] },
+            options: { responsive: true, maintainAspectRatio: false }
+        });
+
+        // -- Handling Data Masuk --
+        client.on('message', (topic, message) => {
+            if (topic === 'eki/conveyor/sensor') {
+                const data = JSON.parse(message.toString());
+                
+                // Update Angka
+                document.getElementById('val-tension').innerHTML = `${data.tension.toFixed(1)}<span class="text-sm font-normal ml-1">N</span>`;
+                document.getElementById('val-rpm').innerHTML = `${data.rpm}<span class="text-sm font-normal ml-1">RPM</span>`;
+                document.getElementById('val-slip').innerHTML = `${data.slip.toFixed(1)}<span class="text-sm font-normal ml-1">%</span>`;
+                document.getElementById('val-step').innerText = data.stepPos;
+
+                // Update Grafik
+                const timeNow = new Date().toLocaleTimeString();
+                tensionChart.data.labels.push(timeNow);
+                tensionChart.data.datasets[0].data.push(data.tension);
+                speedChart.data.labels.push(timeNow);
+                speedChart.data.datasets[0].data.push(data.rpm);
+
+                if (tensionChart.data.labels.length > 20) {
+                    tensionChart.data.labels.shift(); tensionChart.data.datasets[0].data.shift();
+                    speedChart.data.labels.shift(); speedChart.data.datasets[0].data.shift();
+                }
+                tensionChart.update(); speedChart.update();
+            }
+        });
+
+        // -- Fungsi Kontrol --
+        function sendSetpoint() {
+            const val = document.getElementById('sp-range').value;
+            client.publish('eki/conveyor/control', JSON.stringify({ setpoint: parseFloat(val) }));
+            alert('Setpoint Terkirim: ' + val);
+        }
+
+        function sendStop() {
+            client.publish('eki/conveyor/control', JSON.stringify({ action: "STOP" }));
+            alert('EMERGENCY STOP SENT!');
+        }
+
+        function sendPID() {
+            const kp = document.getElementById('kp-in').value;
+            const ki = document.getElementById('ki-in').value;
+            const kd = document.getElementById('kd-in').value;
+            client.publish('eki/conveyor/pid', JSON.stringify({ kp: parseFloat(kp), ki: parseFloat(ki), kd: parseFloat(kd) }));
+            alert('PID Parameters Sent!');
+        }
+
+        document.getElementById('sp-range').oninput = function() {
+            document.getElementById('sp-label').innerText = this.value;
+        };
+
+        lucide.createIcons();
+    </script>
+</body>
+</html>
